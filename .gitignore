@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+.venv
+env/
+venv/
+.vscode/
+diet_data.jsonl
+diet_index.faiss
+diet_texts.npy
+.DS_Store

@@ -1,0 +1,10 @@
+google-generativeai
+faiss-cpu
+tqdm
+numpy
+python-dotenv
+fastapi
+uvicorn
+pydantic
+pymongo[srv]
+certifi
