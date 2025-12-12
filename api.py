@@ -10,10 +10,15 @@ import certifi
 
 # 1. Ayarlar ve Bağlantılar
 load_dotenv()
-app = FastAPI(title="Diet AI API")
+app = FastAPI(title="Diet AI API", docs_url="/docs", redoc_url="/redoc")
 
 genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
 MONGO_URI = os.getenv("MONGODB_URI")
+
+# Ana Sayfa Endpoint'i (Health Check)
+@app.get("/")
+def read_root():
+    return {"message": "Diet AI API is active! Go to /docs for usage."}
 
 # MongoDB Bağlantısı (Global olarak bir kere bağlanır)
 try:
