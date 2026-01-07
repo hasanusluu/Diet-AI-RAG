@@ -8,3 +8,6 @@ uvicorn
 pydantic
 pymongo[srv]
 certifi
+langchain
+langgraph
+langchain-google-genai

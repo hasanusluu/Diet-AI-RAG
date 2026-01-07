@@ -1,12 +1,17 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import List, Optional, TypedDict, Literal
 import os
 import json
 import google.generativeai as genai
 from pymongo import MongoClient
 from dotenv import load_dotenv
 import certifi
+
+# LangChain / LangGraph Imports
+from langgraph.graph import StateGraph, END
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.messages import SystemMessage, HumanMessage
 
 # 1. Ayarlar ve Bağlantılar
 load_dotenv()
@@ -20,9 +25,8 @@ MONGO_URI = os.getenv("MONGODB_URI")
 def read_root():
     return {"message": "Diet AI API is active! Go to /docs for usage."}
 
-# MongoDB Bağlantısı (Global olarak bir kere bağlanır)
+# MongoDB Bağlantısı
 try:
-    # SSL hatası için certifi kullanıyoruz
     client = MongoClient(MONGO_URI, tlsCAFile=certifi.where())
     db = client["diet_db"]
     collection = db["diet_collection"]
@@ -31,7 +35,7 @@ try:
 except Exception as e:
     print(f"❌ MongoDB Hatası: {e}")
 
-# 2. Veri Modelleri (Backendcinin sana göndereceği veri tipi)
+# 2. Veri Modelleri
 class UserRequest(BaseModel):
     age: int
     gender: str
@@ -44,10 +48,12 @@ class UserRequest(BaseModel):
     allergens: Optional[List[str]] = []
     days: int = 1
 
-# 3. API Endpoint'i (Backendcinin istek atacağı adres)
+class ChatRequest(BaseModel):
+    message: str
+
+# 3. Mevcut Diet Plan Endpoint'i
 @app.post("/generate-diet-plan")
 async def generate_diet(request: UserRequest):
-    
     # Kullanıcı bilgilerini stringe çevir (Prompt için)
     user_allergens_str = ", ".join(request.allergens) if request.allergens else "Yok"
     
@@ -149,53 +155,163 @@ async def generate_diet(request: UserRequest):
               "total_protein_g": 0,
               "health_benefit_note": "..."
             }},
-            {{
-              "meal_type": "lunch",
-              "meal_name": "...",
-              "ingredients": ["...", "..."],
-              "total_calories": 0,
-              "total_protein_g": 0,
-              "health_benefit_note": "..."
-            }},
-            {{
-              "meal_type": "dinner",
-              "meal_name": "...",
-              "ingredients": ["...", "..."],
-              "total_calories": 0,
-              "total_protein_g": 0,
-              "health_benefit_note": "..."
-            }},
-            {{
-              "meal_type": "snack",
-              "meal_name": "...",
-              "ingredients": ["...", "..."],
-              "total_calories": 0,
-              "total_protein_g": 0,
-              "health_benefit_note": "..."
-            }}
+            // ... (diğer öğünler)
           ],
           "day_summary": {{
             "total_calories": 0,
             "total_protein_g": 0
           }}
         }}
-        // ... Diğer günler buraya eklenecek (day: 2, day: 3 vb.)
       ],
-      "general_recommendations": [
-        "Öneri 1",
-        "Öneri 2"
-      ],
-      "nutritionist_note": "Buraya sadece diyetisyenin göreceği, hastanın durumuyla ilgili teknik ve spesifik bir not yaz. (Örn: İnsülin direnci riski nedeniyle glisemik indeksi düşük tutuldu vb.)"
+      "general_recommendations": ["..."],
+      "nutritionist_note": "..."
     }}
     """
 
-    # Gemini Çağrısı
     try:
         llm = genai.GenerativeModel("models/gemini-2.5-flash")
         response = llm.generate_content(prompt)
         cleaned_text = response.text.replace("```json", "").replace("```", "").strip()
-        return json.loads(cleaned_text) # JSON olarak döndür
+        return json.loads(cleaned_text)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Model hatası: {str(e)}")
 
-# Çalıştırmak için terminale: uvicorn api:app --reload
+# ---------------------------------------------------------------------------
+# 4. LangGraph Chatbot Yapısı
+# ---------------------------------------------------------------------------
+
+# LLM Model (LangChain uyumlu)
+llm_chat = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=os.getenv("GEMINI_API_KEY"))
+
+# State (Durum) Tanımı
+class AgentState(TypedDict):
+    question: str
+    answer: str
+    category: Literal["nutrition", "chitchat", "off_topic"]
+
+# --- Node 1: Router (Karar Verici) ---
+def router_node(state: AgentState):
+    question = state["question"]
+    print(f"📡 Router Analiz Ediyor: {question}")
+    
+    system_prompt = """
+    Sen bir sınıflandırma asistanısın. Gelen soruyu analiz et ve şu 3 kategoriden birini seç:
+    1. 'nutrition': Beslenme, diyet, yemek kalorisi, tarifler, sağlık, kilo verme/alma ile ilgili sorular.
+    2. 'chitchat': Merhaba, nasılsın, günaydın gibi basit sohbetler.
+    3. 'off_topic': Araba, siyaset, tarih, kodlama veya beslenme dışı herhangi bir konu.
+    
+    SADECE kategoriyi yaz (nutrition, chitchat veya off_topic). Başka bir şey yazma.
+    """
+    
+    result = llm_chat.invoke([SystemMessage(content=system_prompt), HumanMessage(content=question)])
+    category = result.content.strip().lower()
+    
+    # Güvenlik: Eğer model saçma bir şey dönerse off_topic say
+    if category not in ["nutrition", "chitchat", "off_topic"]:
+        category = "off_topic"
+        
+    print(f"🏷️ Kategori: {category}")
+    return {"category": category}
+
+# --- Node 2: Diet Expert (RAG + Nutrition Answer) ---
+def diet_rag_node(state: AgentState):
+    question = state["question"]
+    print("🥦 Diet Expert Çalışıyor...")
+    
+    # 1. RAG için Embedding
+    try:
+        embed_model = "models/text-embedding-004"
+        embedding_response = genai.embed_content(model=embed_model, content=question)
+        query_emb = embedding_response["embedding"]
+        
+        # 2. Vector Search (En alakalı 2 veriyi getir yeterli)
+        pipeline = [
+            {"$vectorSearch": {"index": "default", "path": "embedding", "queryVector": query_emb, "numCandidates": 50, "limit": 2}},
+            {"$project": {"_id": 0, "meals": 1}}
+        ]
+        results = list(collection.aggregate(pipeline))
+        
+        context = ""
+        if results:
+            for i, res in enumerate(results, 1):
+                meals = res.get("meals", {})
+                context += f"\n--- Referans Bilgi {i} ---\n{str(meals)}\n"
+        else:
+            context = "Veritabanında spesifik benzer yemek bulunamadı, genel bilgi kullan."
+            
+    except Exception as e:
+        print(f"RAG Hatası: {e}")
+        context = "Veritabanı bağlantısında sorun oldu, genel bilgi kullan."
+
+    # 3. Cevap Üretme
+    prompt = f"""
+    Sen uzman bir diyetisyensin. Kullanıcının sorusunu cevapla.
+    
+    Soru: {question}
+    
+    Referans Bilgi (Sadece senin kullanman için, kullanıcıya bunlardan bahsetme):
+    {context}
+    
+    TALİMATLAR:
+    1. Cevabın kısa, net ve bilimsel olsun.
+    2. "Veritabanında bulamadım", "Referans bilgiye göre" gibi ifadeler KULLANMA. Doğrudan cevabı ver.
+    3. Eğer referans bilgi yetersizse, genel diyetisyen bilgini kullan.
+    """
+    
+    result = llm_chat.invoke(prompt)
+    return {"answer": result.content}
+
+# --- Node 3: General Chat / Off Topic ---
+def general_chat_node(state: AgentState):
+    category = state["category"]
+    question = state["question"]
+    
+    if category == "chitchat":
+        prompt = "Kullanıcı selam verdi veya hal hatır sordu. Kibarca cevap ver ve konuyu nazikçe diyete veya beslenmeye getir. Çok kısa tut."
+    else: # off_topic
+        prompt = "Kullanıcı diyet dışı bir soru sordu. Kibarca reddet ve sadece diyet, beslenme ve sağlık konularında yardımcı olabileceğini söyle."
+        
+    result = llm_chat.invoke([SystemMessage(content=prompt), HumanMessage(content=question)])
+    return {"answer": result.content}
+
+# --- Graph İnşası ---
+workflow = StateGraph(AgentState)
+
+workflow.add_node("router", router_node)
+workflow.add_node("diet_expert", diet_rag_node)
+workflow.add_node("general_handler", general_chat_node)
+
+workflow.set_entry_point("router")
+
+def route_decision(state: AgentState):
+    if state["category"] == "nutrition":
+        return "diet_expert"
+    return "general_handler"
+
+workflow.add_conditional_edges(
+    "router",
+    route_decision,
+    {
+        "diet_expert": "diet_expert",
+        "general_handler": "general_handler"
+    }
+)
+
+workflow.add_edge("diet_expert", END)
+workflow.add_edge("general_handler", END)
+
+# Compile Graph
+app_graph = workflow.compile()
+
+# 5. Yeni Chat Endpoint
+@app.post("/chat")
+async def chat_endpoint(request: ChatRequest):
+    try:
+        # LangGraph'ı çalıştır
+        initial_state = AgentState(question=request.message, answer="", category="off_topic")
+        result = app_graph.invoke(initial_state)
+        return {"response": result["answer"], "category_detected": result["category"]}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Chatbot hatası: {str(e)}")
+
+# Çalıştırmak için: uvicorn api:app --reload
