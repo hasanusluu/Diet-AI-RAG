@@ -3,7 +3,9 @@ from pydantic import BaseModel
 from typing import List, Optional, TypedDict, Literal
 import os
 import json
+import hashlib
 import google.generativeai as genai
+import asyncio
 from pymongo import MongoClient
 from dotenv import load_dotenv
 import certifi
@@ -54,12 +56,31 @@ class ChatRequest(BaseModel):
 # 3. Mevcut Diet Plan Endpoint'i
 @app.post("/generate-diet-plan")
 async def generate_diet(request: UserRequest):
+    # --- 1. CACHE (HAFIZA) KONTROLÜ ---
+    # Kullanıcı verisinden benzersiz bir imza (hash) oluştur
+    # Bu sayede birebir aynı özelliklerdeki kişi için tekrar üretim yapmayız.
+    
+    sorted_allergens = sorted(request.allergens) if request.allergens else []
+    
+    # Tüm özellikleri birleştirip MD5 hash üretiyoruz (Parmak izi)
+    cache_key_str = f"{request.age}-{request.gender}-{request.height}-{request.weight}-{request.activity_level}-{request.goal}-{request.diet_preference}-{request.health_condition}-{sorted_allergens}-{request.days}"
+    cache_id = hashlib.md5(cache_key_str.encode("utf-8")).hexdigest()
+    
+    # Veritabanında (Cache) var mı?
+    cache_collection = db["diet_cache"]
+    cached_record = cache_collection.find_one({"_id": cache_id})
+    
+    if cached_record:
+        print(f"⚡ HIZLI CEVAP: Sonuç Cache'den getirildi! ID: {cache_id}")
+        return cached_record["response_data"]
+    # ----------------------------------
     # Kullanıcı bilgilerini stringe çevir (Prompt için)
     user_allergens_str = ", ".join(request.allergens) if request.allergens else "Yok"
-    
+
+    # Ortak verileri hazırla
     query = f"{request.age} yaşında {request.gender} {request.height} cm boyunda {request.weight} kg ağırlığında {request.activity_level} aktivite seviyesinde {request.goal} hedefi olan {request.diet_preference} ve {request.health_condition} ve {user_allergens_str} sahip biri için"
 
-    # Embedding oluştur
+    # Embedding oluştur (Sadece bir kez yapılması yeterli)
     try:
         embed_model = "models/text-embedding-004"
         embedding_response = genai.embed_content(model=embed_model, content=query)
@@ -67,7 +88,7 @@ async def generate_diet(request: UserRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Embedding hatası: {str(e)}")
 
-    # MongoDB Vector Search
+    # MongoDB Vector Search (Referans yemekleri bul)
     pipeline = [
         {
             "$vectorSearch": {
@@ -81,100 +102,120 @@ async def generate_diet(request: UserRequest):
         {
             "$project": {
                 "_id": 0,
-                "meals": 1,
-                "person": 1,
-                "score": { "$meta": "vectorSearchScore" }
+                "meals": 1
             }
         }
     ]
     
     results = list(collection.aggregate(pipeline))
     
-    if not results:
-        raise HTTPException(status_code=404, detail="Benzer profil bulunamadı.")
-
     # Benzer yemekleri hazırla
-    similar_meals = []
-    user_allergens_lower = [a.lower() for a in request.allergens] if request.allergens else []
+    similar_meals_context = ""
+    if results:
+        similar_meals = []
+        user_allergens_lower = [a.lower() for a in request.allergens] if request.allergens else []
+        
+        for res in results:
+            meals = res.get("meals", {})
+            filtered_meals = {}
+            for meal_type, info in meals.items():
+                # Basit alerjen kontrolü (warning içinde alerjen var mı)
+                allergen_warning = info.get("allergen_warning", "").lower()
+                if not any(a in allergen_warning for a in user_allergens_lower):
+                    filtered_meals[meal_type] = info
+            if filtered_meals:
+                similar_meals.append(filtered_meals)
+
+        for i, meal in enumerate(similar_meals, 1):
+            similar_meals_context += f"\n--- Benzer kişi {i} öğünleri ---\n"
+            for meal_type, info in meal.items():
+                similar_meals_context += f"- {meal_type}: {info.get('meal_name', '')} ({info.get('total_calories', 0)} kcal)\n"
     
-    for res in results:
-        meals = res.get("meals", {})
-        filtered_meals = {}
-        for meal_type, info in meals.items():
-            allergen_warning = info.get("allergen_warning", "").lower()
-            if not any(a in allergen_warning for a in user_allergens_lower):
-                filtered_meals[meal_type] = info
-        similar_meals.append(filtered_meals)
-
-    # Prompt Hazırlığı
-    context = ""
-    for i, meal in enumerate(similar_meals, 1):
-        context += f"\n--- Benzer kişi {i} öğünleri ---\n"
-        for meal_type, info in meal.items():
-            context += f"- {meal_type}: {info['meal_name']} ({info['total_calories']} kcal)\n"
-
+    # ---------------------------------------------------------
+    # TEK SEFERDE TÜM GÜNLERİ ÜRET (ESKİ YÖNTEM)
+    # ---------------------------------------------------------
     prompt = f"""
-    Sen uzman bir diyetisyen AI’sın.
-    Aşağıda benzer kişilerin günlük diyet planları verilmiştir (Referans olarak kullan):
+    Sen uzman bir diyetisyensin.
+    Aşağıdaki profile sahip kişi için {request.days} günlük yemek planını oluştur.
+    
+    Profil:
+    {request.age} yaş, {request.gender}, {request.height}cm, {request.weight}kg.
+    Aktivite: {request.activity_level}. Hedef: {request.goal}.
+    Tercih: {request.diet_preference}. Durum: {request.health_condition}.
+    ALERJENLER (KESİNLİKLE KULLANMA): {user_allergens_str}
 
-    {context}
-
-    Bu örnekleri ve kullanıcının özelliklerini dikkate alarak;
-    {request.age} yaşında {request.gender}, {request.height} cm boyunda, {request.weight} kg ağırlığında,
-    {request.activity_level} aktivite seviyesinde, {request.goal} hedefi olan, {request.diet_preference} beslenen ve {request.health_condition} biri için 
-    TAM OLARAK {request.days} GÜNLÜK detaylı bir beslenme planı oluştur.
+    Referans Yemekler (Fikir vermesi için):
+    {similar_meals_context}
 
     Kurallar:
-    1. Her gün için 'breakfast', 'lunch', 'dinner', 'snack' öğünlerini içermeli.
-    2. Alerjenleri KESİNLİKLE içermemeli: {user_allergens_str}.
-    3. JSON formatı dışına çıkma.
+    1. {request.days} günün her biri için kahvaltı, öğle, akşam, ara öğün ver.
+    2. Günler arasında yemek çeşitliliği sağla (hep aynı yemekleri yazma).
+    3. ÇOK KISA ve ÖZ ol. Gereksiz açıklama yapma.
+    4. SADECE JSON formatında ver.
 
-    Lütfen cevabı SADECE aşağıdaki JSON formatında ver:
-
-    {{
-      "user_info": {{
-        "age": {request.age},
-        "gender": "{request.gender}",
-        "height": {request.height},
-        "weight": {request.weight},
-        "activity_level": "{request.activity_level}",
-        "goal": "{request.goal}",
-        "diet_preference": "{request.diet_preference}",
-        "health_condition": "{request.health_condition}",
-        "duration_days": {request.days}
-      }},
-      "daily_plans": [
+    İstenen JSON Formatı (Liste içinde objeler):
+    [
         {{
           "day": 1,
           "meals": [
             {{
               "meal_type": "breakfast",
-              "meal_name": "...",
-              "ingredients": ["...", "..."],
-              "total_calories": 0,
-              "total_protein_g": 0,
-              "health_benefit_note": "..."
+              "meal_name": "Yemek Adı",
+              "ingredients": ["malzeme1"], 
+              "total_calories": 500,
+              "total_protein_g": 30,
+              "health_benefit_note": "Kısa not"
             }},
-            // ... (diğer öğünler)
+            ...
           ],
-          "day_summary": {{
-            "total_calories": 0,
-            "total_protein_g": 0
-          }}
-        }}
-      ],
-      "general_recommendations": ["..."],
-      "nutritionist_note": "..."
-    }}
+          "day_summary": {{ "total_calories": 2000, "total_protein_g": 100 }}
+        }},
+        ...
+    ]
     """
 
+    daily_plans = []
     try:
-        llm = genai.GenerativeModel("models/gemini-2.5-flash")
-        response = llm.generate_content(prompt)
-        cleaned_text = response.text.replace("```json", "").replace("```", "").strip()
-        return json.loads(cleaned_text)
+        model = genai.GenerativeModel("models/gemini-2.5-flash")
+        response = await model.generate_content_async(prompt)
+        text = response.text.replace("```json", "").replace("```", "").strip()
+        daily_plans = json.loads(text)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Model hatası: {str(e)}")
+        print(f"Plan üretim hatası: {e}")
+        daily_plans = []
+
+    # Sonucu birleştir
+    final_response = {
+        "user_info": {
+            "age": request.age,
+            "gender": request.gender,
+            "height": request.height,
+            "weight": request.weight,
+            "activity_level": request.activity_level,
+            "goal": request.goal,
+            "diet_preference": request.diet_preference,
+            "health_condition": request.health_condition,
+            "duration_days": request.days
+        },
+        "daily_plans": daily_plans,
+        "general_recommendations": [
+            "Bol su için.",
+            "Düzenli uyuyun.",
+            "İşlenmiş gıdalardan kaçının."
+        ],
+        "nutritionist_note": "Bu liste yapay zeka tarafından oluşturulmuştur, lütfen doktorunuza danışın."
+    }
+
+    # --- SONUCU CACHE'E KAYDET ---
+    try:
+        cache_collection.insert_one({
+            "_id": cache_id, 
+            "response_data": final_response
+        })
+    except Exception as e:
+        print(f"Cache yazma hatası (önemsiz): {e}")
+
+    return final_response
 
 # ---------------------------------------------------------------------------
 # 4. LangGraph Chatbot Yapısı
