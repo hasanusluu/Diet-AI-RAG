@@ -38,7 +38,7 @@ Uygulamanın arayüzünden kareler:
 
 | Beslenme Asistanı | Sohbet Deneyimi | Chatbot Sınırları |
 | :---: | :---: | :---: |
-| <img src="assets/screenshots/4_beslenme_asistani_giris.png" width="250"> | <img src="assets/screenshots/5_beslenme_asistani_sohbet.png" width="250"> | <img src="assets/screenshots/6_beslenme_asistani_chatbot_ornek.png" width="250"> |
+| <img src="assets/screenshots/4_beslenme_asistani_merhaba.png" width="250"> | <img src="assets/screenshots/5_beslenme_asistani_alakali_sohbet.png" width="250"> | <img src="assets/screenshots/6_beslenme_asistani_alakasiz_sohbet.png" width="250"> |
 
 ---
 
