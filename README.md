@@ -32,13 +32,10 @@ Bu proje, modern ve ölçeklenebilir teknolojiler kullanılarak geliştirilmişt
 
 Uygulamanın arayüzünden kareler:
 
-| Takvim & Öğünler | Ana Sayfa | Profil & Öneri Al |
+| | | |
 | :---: | :---: | :---: |
-| <img src="assets/screenshots/1_takvim_gunluk_ogunler.png" width="250"> | <img src="assets/screenshots/2_ana_sayfa.png" width="250"> | <img src="assets/screenshots/3_profil_ve_ogun_onerisi.png" width="250"> |
-
-| Beslenme Asistanı | Sohbet Deneyimi | Chatbot Sınırları |
-| :---: | :---: | :---: |
-| <img src="assets/screenshots/4_beslenme_asistani_merhaba.png" width="250"> | <img src="assets/screenshots/5_beslenme_asistani_alakali_sohbet.png" width="250"> | <img src="assets/screenshots/6_beslenme_asistani_alakasiz_sohbet.png" width="250"> |
+| **Takvim & Öğünler**<br><img src="assets/screenshots/1_takvim_gunluk_ogunler.png" width="180"> | **Ana Sayfa**<br><img src="assets/screenshots/2_ana_sayfa.png" width="180"> | **Profil & Öneri Al**<br><img src="assets/screenshots/3_profil_ve_ogun_onerisi.png" width="180"> |
+| **Beslenme Asistanı**<br><img src="assets/screenshots/4_beslenme_asistani_merhaba.png" width="180"> | **Sohbet Deneyimi**<br><img src="assets/screenshots/5_beslenme_asistani_alakali_sohbet.png" width="180"> | **Chatbot Sınırları**<br><img src="assets/screenshots/6_beslenme_asistani_alakasiz_sohbet.png" width="180"> |
 
 ---
 
